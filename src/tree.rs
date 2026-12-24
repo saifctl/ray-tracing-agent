@@ -6,22 +6,23 @@ use crate::render::{hit, hit_box};
 use crate::scene::{Object, Shape};
 
 /// Nodes in depth-first order: a group is directly followed by its members.
-pub struct Tree<'a>(Vec<Node<'a>>);
+#[derive(Default)]
+pub struct Tree(Vec<Node>);
 
-struct Node<'a> {
+struct Node {
     min: DVec3,
     max: DVec3,
-    /// Set on single objects, not on groups.
-    object: Option<&'a Object>,
+    /// Position in the scene's list. Set on single objects, not on groups.
+    object: Option<usize>,
     /// The node to go on with when a ray misses this one.
     skip: usize,
 }
 
-type Bounded<'a> = (DVec3, DVec3, &'a Object);
+type Bounded = (DVec3, DVec3, usize);
 
-impl<'a> Tree<'a> {
-    pub fn new(objects: &'a [Object]) -> Self {
-        let mut bounded: Vec<Bounded> = objects.iter().map(bounds).collect();
+impl Tree {
+    pub fn new(objects: &[Object]) -> Self {
+        let mut bounded: Vec<Bounded> = objects.iter().enumerate().map(bounds).collect();
         let mut nodes = Vec::with_capacity(objects.len() * 2);
         if !bounded.is_empty() {
             build(&mut bounded, &mut nodes);
@@ -29,15 +30,27 @@ impl<'a> Tree<'a> {
         Self(nodes)
     }
 
-    pub fn nearest(&self, origin: DVec3, direction: DVec3) -> Option<(f64, &'a Object)> {
-        self.search(origin, direction, false)
+    /// `objects` must be the list the tree was made from, here and below.
+    pub fn nearest<'a>(
+        &self,
+        objects: &'a [Object],
+        origin: DVec3,
+        direction: DVec3,
+    ) -> Option<(f64, &'a Object)> {
+        self.search(objects, origin, direction, false)
     }
 
-    pub fn is_blocked(&self, origin: DVec3, direction: DVec3) -> bool {
-        self.search(origin, direction, true).is_some()
+    pub fn is_blocked(&self, objects: &[Object], origin: DVec3, direction: DVec3) -> bool {
+        self.search(objects, origin, direction, true).is_some()
     }
 
-    fn search(&self, origin: DVec3, direction: DVec3, any: bool) -> Option<(f64, &'a Object)> {
+    fn search<'a>(
+        &self,
+        objects: &'a [Object],
+        origin: DVec3,
+        direction: DVec3,
+        any: bool,
+    ) -> Option<(f64, &'a Object)> {
         let inverse_direction = direction.recip();
         let mut best: Option<(f64, &Object)> = None;
         let mut i = 0;
@@ -48,7 +61,7 @@ impl<'a> Tree<'a> {
                 i = node.skip;
                 continue;
             }
-            if let Some(object) = node.object
+            if let Some(object) = node.object.map(|index| &objects[index])
                 && let Some(distance) = hit(&object.shape, origin, direction)
                 && distance < limit
             {
@@ -63,10 +76,10 @@ impl<'a> Tree<'a> {
     }
 }
 
-fn build<'a>(objects: &mut [Bounded<'a>], nodes: &mut Vec<Node<'a>>) {
+fn build(objects: &mut [Bounded], nodes: &mut Vec<Node>) {
     let (min, max) = enclose(objects);
     let index = nodes.len();
-    let object = if let [(_, _, object)] = objects { Some(*object) } else { None };
+    let object = if let [(_, _, index)] = objects { Some(*index) } else { None };
     nodes.push(Node { min, max, object, skip: 0 });
     if object.is_none() {
         let split = best_split(objects);
@@ -110,7 +123,7 @@ fn surface((min, max): (DVec3, DVec3)) -> f64 {
     size.x * size.y + size.y * size.z + size.z * size.x
 }
 
-fn bounds(object: &Object) -> Bounded<'_> {
+fn bounds((index, object): (usize, &Object)) -> Bounded {
     let around = |center: &[f64; 3], radius: f64| {
         (DVec3::from(*center) - radius, DVec3::from(*center) + radius)
     };
@@ -120,7 +133,7 @@ fn bounds(object: &Object) -> Bounded<'_> {
         Shape::Dome { center, radius, .. } => around(center, *radius),
         Shape::Box { min, max } => ((*min).into(), (*max).into()),
     };
-    (min, max, object)
+    (min, max, index)
 }
 
 #[cfg(test)]
@@ -144,11 +157,12 @@ mod tests {
                 .iter()
                 .filter_map(|object| hit(&object.shape, origin, direction))
                 .min_by(f64::total_cmp);
-            assert_eq!(tree.nearest(origin, direction).map(|(distance, _)| distance), expected);
-            assert_eq!(tree.is_blocked(origin, direction), expected.is_some());
+            let found = tree.nearest(&scene.objects, origin, direction);
+            assert_eq!(found.map(|(distance, _)| distance), expected);
+            assert_eq!(tree.is_blocked(&scene.objects, origin, direction), expected.is_some());
             hits += expected.is_some() as usize;
         }
         assert!((1_000..19_900).contains(&hits), "{hits} hits test too little");
-        assert!(Tree::new(&[]).nearest(DVec3::ZERO, DVec3::X).is_none());
+        assert!(Tree::new(&[]).nearest(&[], DVec3::ZERO, DVec3::X).is_none());
     }
 }

@@ -16,13 +16,14 @@ const EPSILON: f64 = 1e-4;
 /// Renders to 8-bit sRGB. The scene must have passed `validate`.
 pub fn render(scene: &Scene, width: usize, height: usize, samples: usize) -> Vec<u8> {
     let mut sums = vec![DVec3::ZERO; width * height];
-    accumulate(scene, (width, height), 0, &mut sums, 0..samples);
+    accumulate(scene, &Tree::new(&scene.objects), (width, height), 0, &mut sums, 0..samples);
     sums.iter().flat_map(|&sum| to_srgb(sum / samples as f64)).collect()
 }
 
 /// Adds samples to `sums`, which holds whole rows from `first_row` on, using every core.
 pub fn accumulate(
     scene: &Scene,
+    tree: &Tree,
     (width, height): (usize, usize),
     first_row: usize,
     sums: &mut [DVec3],
@@ -32,7 +33,6 @@ pub fn accumulate(
     let (right, up, forward) = basis(&scene.camera);
     let half = (scene.camera.fov.to_radians() / 2.0).tan();
 
-    let tree = Tree::new(&scene.objects);
     let rows = Mutex::new(sums.chunks_mut(width).zip(first_row..));
     let work = || {
         loop {
@@ -43,7 +43,7 @@ pub fn accumulate(
                     let u = (2.0 * (x as f64 + rng.next()) - width as f64) / height as f64;
                     let v = 1.0 - 2.0 * (y as f64 + rng.next()) / height as f64;
                     let direction = (forward + half * (u * right + v * up)).normalize();
-                    *sum += trace(scene, &tree, position, direction, &mut rng);
+                    *sum += trace(scene, tree, position, direction, &mut rng);
                 }
             }
         }
@@ -83,7 +83,7 @@ fn trace(
     let mut light = DVec3::ZERO;
     let mut throughput = DVec3::ONE;
     for _ in 0..MAX_BOUNCES {
-        let Some((distance, object)) = tree.nearest(origin, direction) else {
+        let Some((distance, object)) = tree.nearest(&scene.objects, origin, direction) else {
             let t = direction.y.max(0.0).sqrt();
             let sky = DVec3::from(scene.sky.horizon).lerp(scene.sky.zenith.into(), t);
             return light + throughput * sky;
@@ -101,7 +101,7 @@ fn trace(
                     let to_sun = DVec3::from(sun.direction).normalize();
                     let cosine = normal.dot(to_sun);
                     // shortcut: glass casts a solid shadow, add caustics if glass scenes look too dark.
-                    if cosine > 0.0 && !tree.is_blocked(origin, to_sun) {
+                    if cosine > 0.0 && !tree.is_blocked(&scene.objects, origin, to_sun) {
                         light += throughput * DVec3::from(sun.color) * cosine;
                     }
                 }
@@ -343,12 +343,13 @@ mod tests {
             "material": {"type": "diffuse", "color": [0.8, 0.3, 0.1]},
         }]);
         let scene = scene(0.5, json!(null), ball);
+        let tree = Tree::new(&scene.objects);
         let mut whole = vec![DVec3::ZERO; 8 * 6];
-        accumulate(&scene, (8, 6), 0, &mut whole, 0..2);
+        accumulate(&scene, &tree, (8, 6), 0, &mut whole, 0..2);
         let mut parts = vec![DVec3::ZERO; 8 * 6];
         for sample in 0..2 {
             for (band, rows) in parts.chunks_mut(8 * 4).enumerate() {
-                accumulate(&scene, (8, 6), band * 4, rows, sample..sample + 1);
+                accumulate(&scene, &tree, (8, 6), band * 4, rows, sample..sample + 1);
             }
         }
         assert_eq!(whole, parts);

@@ -2,13 +2,11 @@
 // and all of them follow the same camera moves, so they stay in step.
 
 const MAX_SAMPLES = 512; // then rest, so an open tab does not keep every core busy
-const COARSE = [8, 4, 2];
+const SETTLE = 120; // ms without a move before spending time on detail
 
 let engine, view, bands;
-let step = Infinity;
-
-const next = new MessageChannel();
-next.port1.onmessage = draw;
+let frame = 0; // the page numbers every change, so work for an older one can be dropped
+let timer;
 
 onmessage = async ({ data }) => {
   if (data.start) {
@@ -23,9 +21,10 @@ onmessage = async ({ data }) => {
     postMessage({ loaded: true });
   }
   for (const [move, ...amounts] of data.moves ?? []) engine[move](...amounts);
-  const resting = step === Infinity;
-  step = 0;
-  if (resting) next.port2.postMessage(0);
+  frame = data.frame;
+  sendWhole(data.block, bands.map((band) => draw(band, data.block, 0)));
+  clearTimeout(timer);
+  timer = setTimeout(refine, SETTLE, frame, data.block);
 };
 
 function loadScene(text) {
@@ -41,26 +40,43 @@ function readText(length) {
   return new TextDecoder().decode(new Uint8Array(engine.memory.buffer, address, length));
 }
 
-// Does one small piece of work, then lets waiting messages in, so the mouse never lags behind.
-function draw() {
-  const pass = Math.floor(step / bands.length);
-  if (pass === 0) {
-    // The coarsest pass is quick, so do it whole: the picture then moves in one piece.
-    bands.forEach((band) => drawBand(band, COARSE[0], 0));
-    step = bands.length;
-  } else {
-    const sample = Math.max(0, pass - COARSE.length);
-    drawBand(bands[step % bands.length], COARSE[pass] ?? 1, sample);
-    step += 1;
+// Sharpens the image strip by strip, and stops as soon as something changes.
+async function refine(current, shown) {
+  for (const block of [4, 2]) {
+    if (block >= shown) continue;
+    const strips = [];
+    for (const band of bands) {
+      strips.push(draw(band, block, 0));
+      await breathe();
+      if (frame !== current) return;
+    }
+    sendWhole(block, strips);
   }
-  if (step >= bands.length * (COARSE.length + MAX_SAMPLES)) step = Infinity;
-  else next.port2.postMessage(0);
+  for (let sample = 0; sample < MAX_SAMPLES; sample++) {
+    for (const band of bands) {
+      const pixels = draw(band, 1, sample);
+      postMessage({ frame, band, pixels, samples: sample + 1 }, [pixels.buffer]);
+      await breathe();
+      if (frame !== current) return;
+    }
+  }
 }
 
-function drawBand(band, block, sample) {
+// Lets waiting messages in. Unlike setTimeout, this has no minimum delay.
+const channel = new MessageChannel();
+const breathe = () => new Promise((resolve) => {
+  channel.port1.onmessage = resolve;
+  channel.port2.postMessage(0);
+});
+
+function draw(band, block, sample) {
   const { width, height, rows } = view;
   const address = engine.render(width, height, band * rows, rows, block, sample);
   // Copied out, because the next call reuses this memory.
-  const pixels = new Uint8ClampedArray(engine.memory.buffer, address, width * rows * 4).slice();
-  postMessage({ band, pixels, samples: block === 1 ? sample + 1 : 0 }, [pixels.buffer]);
+  const length = (width / block) * (rows / block) * 4;
+  return new Uint8ClampedArray(engine.memory.buffer, address, length).slice();
+}
+
+function sendWhole(block, strips) {
+  postMessage({ frame, block, bands, strips }, strips.map((strip) => strip.buffer));
 }

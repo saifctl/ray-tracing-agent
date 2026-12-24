@@ -7,10 +7,12 @@ use glam::DVec3;
 use crate::camera;
 use crate::render::{accumulate, to_srgb};
 use crate::scene::{Camera, Scene};
+use crate::tree::Tree;
 
 #[derive(Default)]
 struct State {
     scene: Option<Scene>,
+    tree: Tree,
     /// Text passed in or out.
     text: Vec<u8>,
     sums: Vec<DVec3>,
@@ -35,6 +37,7 @@ extern "C" fn load() -> usize {
         let parsed = serde_json::from_slice::<Scene>(&state.text).map_err(|e| e.to_string());
         match parsed.and_then(|scene| scene.validate().map(|()| scene)) {
             Ok(scene) => {
+                state.tree = Tree::new(&scene.objects);
                 state.scene = Some(scene);
                 0
             }
@@ -78,9 +81,9 @@ fn with_camera(change: impl FnOnce(&mut Camera)) {
     });
 }
 
-/// Renders some rows as RGBA and returns their address. `block` is the size of the coarse pixels
-/// shown while moving, and must divide the other sizes. With a block of 1, call this with sample
-/// 0, 1, 2 and so on: each call adds to the last and returns a sharper image.
+/// Renders some rows as RGBA and returns their address. A `block` above 1 gives a quick image that
+/// is that many times smaller, and must divide the other sizes. Call this with sample 0, 1, 2 and
+/// so on: each call adds to the last and returns a cleaner image.
 #[unsafe(no_mangle)]
 extern "C" fn render(
     width: usize,
@@ -91,23 +94,22 @@ extern "C" fn render(
     sample: usize,
 ) -> *const u8 {
     STATE.with_borrow_mut(|state| {
-        let State { scene, sums, rgba, .. } = state;
+        let State { scene, tree, sums, rgba, .. } = state;
+        let columns = width / block;
+        let count = columns * (rows / block);
         rgba.clear();
-        rgba.resize(width * rows * 4, 255);
+        rgba.resize(count * 4, 255);
         let Some(scene) = scene else { return rgba.as_ptr() };
 
         sums.resize(width * height, DVec3::ZERO);
-        let columns = width / block;
-        let start = first_row * width;
-        let band = &mut sums[start..start + columns * (rows / block)];
+        let band = &mut sums[first_row * width..][..count];
         if sample == 0 {
             band.fill(DVec3::ZERO);
         }
-        accumulate(scene, (columns, height / block), first_row / block, band, sample..sample + 1);
-        // Converted once per block, not per pixel: this is most of the work in a coarse image.
-        let colors: Vec<_> = band.iter().map(|&sum| to_srgb(sum / (sample + 1) as f64)).collect();
-        for (i, pixel) in rgba.chunks_mut(4).enumerate() {
-            pixel[..3].copy_from_slice(&colors[i / width / block * columns + i % width / block]);
+        let size = (columns, height / block);
+        accumulate(scene, tree, size, first_row / block, band, sample..sample + 1);
+        for (pixel, sum) in rgba.chunks_mut(4).zip(band) {
+            pixel[..3].copy_from_slice(&to_srgb(*sum / (sample + 1) as f64));
         }
         rgba.as_ptr()
     })

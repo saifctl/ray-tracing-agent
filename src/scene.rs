@@ -107,7 +107,7 @@ impl Scene {
                 return Err("sun.color must not be negative".into());
             }
         }
-        // shortcut: the tree over the objects is rebuilt for every strip drawn, keep it before raising this.
+        // The limit tree.rs is built for.
         if self.objects.len() > 500 {
             return Err("at most 500 objects are supported".into());
         }

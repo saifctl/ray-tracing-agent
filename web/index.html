@@ -67,16 +67,63 @@ const say = (text, error = false) => {
 // One core stays free for the page itself.
 const count = Math.min(16, Math.max(1, (navigator.hardwareConcurrency || 4) - 1));
 let workers = [];
-const tell = (message) => workers.forEach((worker) => worker.postMessage(message));
+
+let frame = 0; // counts changes, so strips drawn for an older view can be dropped
+let busy = false; // a change is out, and not every worker has answered yet
+let sentAt = 0;
+let block = 8; // how many times smaller the image is while moving
+let sharp = false; // full-size strips have started to arrive
+const layers = new Map(); // small images being put together, by block size
+
+function send(message) {
+  frame += 1;
+  busy = true;
+  sharp = false;
+  sentAt = performance.now();
+  if (!status.classList.contains("error")) say("Rendering");
+  for (const layer of layers.values()) layer.missing = count;
+  workers.forEach((worker) => worker.postMessage({ ...message, frame, block }));
+}
+
+// Shows a small image only once every worker has sent its part, so a moving picture never tears.
+function collect({ block: size, bands, strips }) {
+  if (!layers.has(size)) {
+    const small = new OffscreenCanvas(view.width / size, view.height / size);
+    layers.set(size, { small, context: small.getContext("2d"), missing: count });
+  }
+  const layer = layers.get(size);
+  strips.forEach((strip, i) => {
+    const image = new ImageData(strip, view.width / size);
+    layer.context.putImageData(image, 0, bands[i] * view.rows / size);
+  });
+  layer.missing -= 1;
+  if (layer.missing) return;
+  if (!sharp) context.drawImage(layer.small, 0, 0, view.width, view.height);
+  if (!busy) return;
+
+  // The first image after a change. Halving the block takes about four times as long.
+  busy = false;
+  const time = performance.now() - sentAt;
+  if (time > 45) block = Math.min(8, block * 2);
+  else if (time < 9) block = Math.max(2, block / 2);
+  sendMoves();
+}
 
 function receive({ data }, isFirst) {
-  if (data.pixels) {
+  if (data.frame !== undefined && data.frame !== frame) return;
+  if (data.strips) {
+    collect(data);
+  } else if (data.pixels) {
+    sharp = true;
     context.putImageData(new ImageData(data.pixels, view.width), 0, data.band * view.rows);
     // An error stays readable until a scene loads.
-    if (isFirst && data.samples && !status.classList.contains("error")) {
+    if (isFirst && !status.classList.contains("error")) {
       say(`${data.samples} sample${data.samples > 1 ? "s" : ""} per pixel`);
     }
   } else if (isFirst && data.error) {
+    // The workers kept the old scene, so go on with that.
+    frame -= 1;
+    busy = false;
     say(`This scene has a problem: ${data.error}`, true);
   } else if (isFirst && data.loaded) {
     say("Rendering");
@@ -109,18 +156,19 @@ async function start() {
 async function openPicked() {
   const response = await fetch(picker.value);
   if (!response.ok) return say(`Could not load ${picker.value}`, true);
-  tell({ scene: await response.text() });
+  send({ scene: await response.text() });
 }
 
-// Moves are sent once per frame, however often the mouse reports.
+// Moves add up until the last one is on screen, so a slow computer drops frames but never lags.
 let moves = [];
+function sendMoves() {
+  if (busy || !moves.length) return;
+  send({ moves });
+  moves = [];
+}
 function move(...change) {
-  if (!moves.length) {
-    requestAnimationFrame(() => {
-      tell({ moves });
-      moves = [];
-    });
-  }
+  if (!workers.length) return;
+  if (!busy && !moves.length) requestAnimationFrame(sendMoves);
   const same = moves.find(([kind]) => kind === change[0]);
   if (!same) moves.push(change);
   else if (change[0] === "zoom") same[1] *= change[1];
@@ -176,7 +224,7 @@ canvas.addEventListener("keydown", (event) => {
 
 picker.addEventListener("change", openPicked);
 document.getElementById("file").addEventListener("change", async ({ target }) => {
-  if (target.files[0]) tell({ scene: await target.files[0].text() });
+  if (target.files[0]) send({ scene: await target.files[0].text() });
   target.value = ""; // so the same file can be opened again after an edit
 });
 document.getElementById("save-image").addEventListener("click", () => {

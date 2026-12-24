@@ -9,6 +9,7 @@ use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use ray_tracing_agent::camera::{orbit, pan, zoom};
 use ray_tracing_agent::render::{accumulate, to_srgb};
 use ray_tracing_agent::scene::Scene;
+use ray_tracing_agent::tree::Tree;
 
 const WIDTH: usize = 960;
 const HEIGHT: usize = 540;
@@ -24,6 +25,7 @@ pub fn run(mut scene: Scene) -> Result<(), Box<dyn Error>> {
     let mut window = Window::new(TITLE, WIDTH, HEIGHT, WindowOptions::default())?;
     window.set_target_fps(60);
 
+    let tree = Tree::new(&scene.objects); // only the camera moves
     let mut screen = vec![0; WIDTH * HEIGHT];
     let mut sums = vec![DVec3::ZERO; WIDTH * HEIGHT];
     let (mut samples, mut row) = (0, 0);
@@ -36,7 +38,7 @@ pub fn run(mut scene: Scene) -> Result<(), Box<dyn Error>> {
         if moved {
             sums.fill(DVec3::ZERO);
             (samples, row) = (0, 0);
-            draw_coarse(&scene, block, &mut screen);
+            draw_coarse(&scene, &tree, block, &mut screen);
             if start.elapsed() > FRAME {
                 block = (block + 1).min(16);
             } else if start.elapsed() < FRAME / 3 {
@@ -46,7 +48,7 @@ pub fn run(mut scene: Scene) -> Result<(), Box<dyn Error>> {
         while samples < MAX_SAMPLES && start.elapsed() < FRAME {
             let pixels = row * WIDTH..(row + BAND).min(HEIGHT) * WIDTH;
             let band = &mut sums[pixels.clone()];
-            accumulate(&scene, (WIDTH, HEIGHT), row, band, samples..samples + 1);
+            accumulate(&scene, &tree, (WIDTH, HEIGHT), row, band, samples..samples + 1);
             for (pixel, sum) in screen[pixels].iter_mut().zip(band) {
                 *pixel = pack(*sum / (samples + 1) as f64);
             }
@@ -86,10 +88,10 @@ pub fn run(mut scene: Scene) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn draw_coarse(scene: &Scene, block: usize, screen: &mut [u32]) {
+fn draw_coarse(scene: &Scene, tree: &Tree, block: usize, screen: &mut [u32]) {
     let (width, height) = (WIDTH.div_ceil(block), HEIGHT.div_ceil(block));
     let mut sums = vec![DVec3::ZERO; width * height];
-    accumulate(scene, (width, height), 0, &mut sums, 0..1);
+    accumulate(scene, tree, (width, height), 0, &mut sums, 0..1);
     for (i, pixel) in screen.iter_mut().enumerate() {
         *pixel = pack(sums[i / WIDTH / block * width + i % WIDTH / block]);
     }
