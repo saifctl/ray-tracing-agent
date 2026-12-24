@@ -1,22 +1,17 @@
-//! What the browser calls. `web/worker.js` is the other side.
+//! What the browser calls. `web/ray-tracer.js` is the other side, and traces the rays.
 
 use std::cell::RefCell;
 
-use glam::DVec3;
-
-use crate::camera;
-use crate::render::{accumulate, to_srgb};
 use crate::scene::{Camera, Scene};
-use crate::tree::Tree;
+use crate::{camera, gpu};
 
 #[derive(Default)]
 struct State {
     scene: Option<Scene>,
-    tree: Tree,
     /// Text passed in or out.
     text: Vec<u8>,
-    sums: Vec<DVec3>,
-    rgba: Vec<u8>,
+    view: [f32; 28],
+    objects: Vec<[f32; 4]>,
 }
 
 thread_local!(static STATE: RefCell<State> = RefCell::default());
@@ -37,7 +32,7 @@ extern "C" fn load() -> usize {
         let parsed = serde_json::from_slice::<Scene>(&state.text).map_err(|e| e.to_string());
         match parsed.and_then(|scene| scene.validate().map(|()| scene)) {
             Ok(scene) => {
-                state.tree = Tree::new(&scene.objects);
+                state.objects = gpu::objects(&scene.objects);
                 state.scene = Some(scene);
                 0
             }
@@ -81,36 +76,23 @@ fn with_camera(change: impl FnOnce(&mut Camera)) {
     });
 }
 
-/// Renders some rows as RGBA and returns their address. A `block` above 1 gives a quick image that
-/// is that many times smaller, and must divide the other sizes. Call this with sample 0, 1, 2 and
-/// so on: each call adds to the last and returns a cleaner image.
+/// Writes the camera, sky and sun for the shader and returns the address of the 28 numbers.
 #[unsafe(no_mangle)]
-extern "C" fn render(
-    width: usize,
-    height: usize,
-    first_row: usize,
-    rows: usize,
-    block: usize,
-    sample: usize,
-) -> *const u8 {
+extern "C" fn view() -> *const f32 {
     STATE.with_borrow_mut(|state| {
-        let State { scene, tree, sums, rgba, .. } = state;
-        let columns = width / block;
-        let count = columns * (rows / block);
-        rgba.clear();
-        rgba.resize(count * 4, 255);
-        let Some(scene) = scene else { return rgba.as_ptr() };
-
-        sums.resize(width * height, DVec3::ZERO);
-        let band = &mut sums[first_row * width..][..count];
-        if sample == 0 {
-            band.fill(DVec3::ZERO);
-        }
-        let size = (columns, height / block);
-        accumulate(scene, tree, size, first_row / block, band, sample..sample + 1);
-        for (pixel, sum) in rgba.chunks_mut(4).zip(band) {
-            pixel[..3].copy_from_slice(&to_srgb(*sum / (sample + 1) as f64));
-        }
-        rgba.as_ptr()
+        state.view = state.scene.as_ref().map_or([0.0; 28], gpu::view);
+        state.view.as_ptr()
     })
+}
+
+/// The address of the object tree and objects for the shader. `texels` gives the length.
+#[unsafe(no_mangle)]
+extern "C" fn objects() -> *const f32 {
+    STATE.with_borrow(|state| state.objects.as_ptr().cast())
+}
+
+/// How many groups of four numbers `objects` holds.
+#[unsafe(no_mangle)]
+extern "C" fn texels() -> usize {
+    STATE.with_borrow(|state| state.objects.len())
 }

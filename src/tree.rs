@@ -7,15 +7,15 @@ use crate::scene::{Object, Shape};
 
 /// Nodes in depth-first order: a group is directly followed by its members.
 #[derive(Default)]
-pub struct Tree(Vec<Node>);
+pub struct Tree(pub(crate) Vec<Node>);
 
-struct Node {
-    min: DVec3,
-    max: DVec3,
+pub(crate) struct Node {
+    pub min: DVec3,
+    pub max: DVec3,
     /// Position in the scene's list. Set on single objects, not on groups.
-    object: Option<usize>,
+    pub object: Option<usize>,
     /// The node to go on with when a ray misses this one.
-    skip: usize,
+    pub skip: usize,
 }
 
 type Bounded = (DVec3, DVec3, usize);

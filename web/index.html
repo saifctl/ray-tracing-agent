@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ray tracer</title>
+<link rel="icon" href="data:,">
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -22,12 +23,26 @@
   select:hover, button:hover, .file:hover { background: #2d3138; }
   :focus-visible, .file:focus-within { outline: 2px solid #ff8a3d; outline-offset: 2px; }
   .file input { position: absolute; opacity: 0; width: 1px; height: 1px; }
-  canvas {
-    width: 100%; max-width: min(1280px, calc((100vh - 170px) * 960 / 544)); min-width: min(100%, 320px);
-    aspect-ratio: 960 / 544; background: #000; border-radius: 6px;
-    cursor: grab; touch-action: none;
+  main { width: 100%; max-width: 1280px; display: flex; flex-wrap: wrap; justify-content: center; align-items: flex-start; gap: 16px; }
+  ray-scene {
+    flex: 1 1 480px; min-width: 0; max-width: calc((100vh - 170px) * 16 / 9);
+    background: #000; border-radius: 6px;
   }
-  canvas:active { cursor: grabbing; }
+  #export { flex: 1 1 300px; max-width: 420px; display: grid; gap: 12px; }
+  #export[hidden] { display: none; }
+  h2 { margin: 0; font-size: 15px; font-weight: 600; }
+  .field { display: grid; gap: 4px; }
+  .check { display: flex; align-items: center; gap: 8px; min-height: 40px; }
+  .check input { width: 18px; height: 18px; accent-color: #ff8a3d; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; }
+  input[type=text], textarea {
+    width: 100%; padding: 8px 12px; background: #0e1012; color: inherit;
+    border: 1px solid #3b4048; border-radius: 6px; font: inherit;
+  }
+  textarea { height: 160px; resize: vertical; font: 12px/1.5 ui-monospace, Consolas, monospace; }
+  #export p { margin: 0; color: #a3a9b2; font-size: 14px; }
+  #copy { background: #ff8a3d; border-color: #ff8a3d; color: #15171a; font-weight: 600; }
+  #copy:hover { background: #ffa264; }
   footer { color: #a3a9b2; font-size: 14px; justify-content: space-between; }
   #status { font-variant-numeric: tabular-nums; }
   #status.error { color: #ff9b8a; }
@@ -45,202 +60,211 @@
   <label class="file">Open scene file<input id="file" type="file" accept=".json,application/json"></label>
   <button id="save-image">Save image</button>
   <button id="save-scene">Save scene</button>
+  <button id="open-export" aria-expanded="false" aria-controls="export">Export</button>
 </header>
-<canvas id="canvas" width="960" height="544" tabindex="0" role="img"
-  aria-label="Ray traced scene. Arrow keys orbit, plus and minus zoom."></canvas>
+<main>
+  <ray-scene id="view" controls="full"
+    label="Ray traced scene. Arrow keys orbit, plus and minus zoom."></ray-scene>
+  <section id="export" aria-labelledby="export-title" hidden>
+    <h2 id="export-title">Export this view</h2>
+    <div class="field">
+      <label for="format">Format</label>
+      <select id="format">
+        <option value="html">HTML to paste in a page</option>
+        <option value="react">React component</option>
+        <option value="file">One file that works offline</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="motion">Motion</label>
+      <select id="motion">
+        <option value="none">Still</option>
+        <option value="sway">Sway gently</option>
+        <option value="spin">Spin around</option>
+        <option value="pointer">Follow the pointer</option>
+        <option value="scroll">Turn with page scroll</option>
+      </select>
+    </div>
+    <label class="check"><input id="drag" type="checkbox" checked>Visitors can drag to look around</label>
+    <div class="field">
+      <label for="label">Description for screen readers</label>
+      <input id="label" type="text">
+    </div>
+    <div class="field">
+      <label for="code">Code</label>
+      <textarea id="code" readonly spellcheck="false"></textarea>
+    </div>
+    <div class="row">
+      <button id="copy">Copy code</button>
+      <button id="download">Download file</button>
+    </div>
+    <p id="note" role="status"></p>
+  </section>
+</main>
 <footer>
   <span>Drag to orbit. Right-drag or Shift-drag to pan. Scroll or pinch to zoom.</span>
   <span id="status" role="status">Loading</span>
 </footer>
 <script type="module">
-const canvas = document.getElementById("canvas");
-const context = canvas.getContext("2d");
-const status = document.getElementById("status");
-const picker = document.getElementById("scene");
-const view = { width: canvas.width, height: canvas.height, rows: 8 };
+import "./ray-tracer.js";
+
+const $ = (id) => document.getElementById(id);
+const view = $("view");
+const picker = $("scene");
 
 const say = (text, error = false) => {
-  status.textContent = text;
-  status.classList.toggle("error", error);
+  $("status").textContent = text;
+  $("status").classList.toggle("error", error);
 };
 
-// One core stays free for the page itself.
-const count = Math.min(16, Math.max(1, (navigator.hardwareConcurrency || 4) - 1));
-let workers = [];
+view.addEventListener("loaded", () => say("Rendering"));
+view.addEventListener("problem", ({ detail }) => say(detail, true));
+view.addEventListener("progress", ({ detail: samples }) => {
+  // An error stays readable until a scene loads.
+  if ($("status").classList.contains("error")) return;
+  say(samples ? `${samples} sample${samples > 1 ? "s" : ""} per pixel` : "Moving");
+});
 
-let frame = 0; // counts changes, so strips drawn for an older view can be dropped
-let busy = false; // a change is out, and not every worker has answered yet
-let sentAt = 0;
-let block = 8; // how many times smaller the image is while moving
-let sharp = false; // full-size strips have started to arrive
-const layers = new Map(); // small images being put together, by block size
-
-function send(message) {
-  frame += 1;
-  busy = true;
-  sharp = false;
-  sentAt = performance.now();
-  if (!status.classList.contains("error")) say("Rendering");
-  for (const layer of layers.values()) layer.missing = count;
-  workers.forEach((worker) => worker.postMessage({ ...message, frame, block }));
+function open(scene, name) {
+  view.setAttribute("scene", scene);
+  $("label").value = name;
+  if (!$("export").hidden) writeCode();
 }
-
-// Shows a small image only once every worker has sent its part, so a moving picture never tears.
-function collect({ block: size, bands, strips }) {
-  if (!layers.has(size)) {
-    const small = new OffscreenCanvas(view.width / size, view.height / size);
-    layers.set(size, { small, context: small.getContext("2d"), missing: count });
-  }
-  const layer = layers.get(size);
-  strips.forEach((strip, i) => {
-    const image = new ImageData(strip, view.width / size);
-    layer.context.putImageData(image, 0, bands[i] * view.rows / size);
-  });
-  layer.missing -= 1;
-  if (layer.missing) return;
-  if (!sharp) context.drawImage(layer.small, 0, 0, view.width, view.height);
-  if (!busy) return;
-
-  // The first image after a change. Halving the block takes about four times as long.
-  busy = false;
-  const time = performance.now() - sentAt;
-  if (time > 45) block = Math.min(8, block * 2);
-  else if (time < 9) block = Math.max(2, block / 2);
-  sendMoves();
-}
-
-function receive({ data }, isFirst) {
-  if (data.frame !== undefined && data.frame !== frame) return;
-  if (data.strips) {
-    collect(data);
-  } else if (data.pixels) {
-    sharp = true;
-    context.putImageData(new ImageData(data.pixels, view.width), 0, data.band * view.rows);
-    // An error stays readable until a scene loads.
-    if (isFirst && !status.classList.contains("error")) {
-      say(`${data.samples} sample${data.samples > 1 ? "s" : ""} per pixel`);
-    }
-  } else if (isFirst && data.error) {
-    // The workers kept the old scene, so go on with that.
-    frame -= 1;
-    busy = false;
-    say(`This scene has a problem: ${data.error}`, true);
-  } else if (isFirst && data.loaded) {
-    say("Rendering");
-  } else if (data.saved) {
-    download(new Blob([data.saved], { type: "application/json" }), "scene.json");
-  }
-}
-
-async function start() {
-  const response = await fetch("ray_tracing_agent.wasm");
-  if (!response.ok) throw new Error("the engine is missing, build it as the README says");
-  const module = await WebAssembly.compile(await response.arrayBuffer());
-  const bands = Array.from({ length: view.height / view.rows }, (_, band) => band);
-  workers = await Promise.all(Array.from({ length: count }, (_, i) => new Promise((resolve, reject) => {
-    const worker = new Worker("worker.js");
-    worker.onerror = (event) => {
-      say(`The renderer stopped: ${event.message}. Reload the page to restart it.`, true);
-      reject(new Error(event.message));
-    };
-    worker.onmessage = () => {
-      worker.onmessage = (event) => receive(event, i === 0);
-      resolve(worker);
-    };
-    // Every worker takes every count-th strip, which spreads the slow parts of the image.
-    worker.postMessage({ start: { module, view, bands: bands.filter((band) => band % count === i) } });
-  })));
-  await openPicked();
-}
-
 async function openPicked() {
   const response = await fetch(picker.value);
   if (!response.ok) return say(`Could not load ${picker.value}`, true);
-  send({ scene: await response.text() });
+  open(await response.text(), `Ray traced scene: ${picker.selectedOptions[0].text}`);
 }
-
-// Moves add up until the last one is on screen, so a slow computer drops frames but never lags.
-let moves = [];
-function sendMoves() {
-  if (busy || !moves.length) return;
-  send({ moves });
-  moves = [];
-}
-function move(...change) {
-  if (!workers.length) return;
-  if (!busy && !moves.length) requestAnimationFrame(sendMoves);
-  const same = moves.find(([kind]) => kind === change[0]);
-  if (!same) moves.push(change);
-  else if (change[0] === "zoom") same[1] *= change[1];
-  else { same[1] += change[1]; same[2] += change[2]; }
-}
-
-const pointers = new Map();
-const pinch = () => {
-  const [a, b] = [...pointers.values()];
-  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, size: Math.hypot(a.x - b.x, a.y - b.y) || 1 };
-};
-canvas.addEventListener("pointerdown", (event) => {
-  canvas.setPointerCapture(event.pointerId);
-  pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
-});
-canvas.addEventListener("pointermove", (event) => {
-  const last = pointers.get(event.pointerId);
-  if (!last) return;
-  const now = { x: event.clientX, y: event.clientY };
-  const height = canvas.clientHeight;
-  if (pointers.size === 2) {
-    const before = pinch();
-    pointers.set(event.pointerId, now);
-    const after = pinch();
-    move("zoom", before.size / after.size);
-    move("pan", (after.x - before.x) / height, (after.y - before.y) / height);
-    return;
-  }
-  pointers.set(event.pointerId, now);
-  const [dx, dy] = [now.x - last.x, now.y - last.y];
-  if (event.buttons & 2 || event.shiftKey) move("pan", dx / height, dy / height);
-  else move("orbit", dx, dy);
-});
-for (const end of ["pointerup", "pointercancel"]) {
-  canvas.addEventListener(end, (event) => pointers.delete(event.pointerId));
-}
-canvas.addEventListener("contextmenu", (event) => event.preventDefault());
-canvas.addEventListener("wheel", (event) => {
-  event.preventDefault();
-  if (event.deltaY) move("zoom", event.deltaY > 0 ? 1 / 0.9 : 0.9);
-}, { passive: false });
-
-const keys = {
-  ArrowLeft: ["orbit", 20, 0], ArrowRight: ["orbit", -20, 0],
-  ArrowUp: ["orbit", 0, 20], ArrowDown: ["orbit", 0, -20],
-  "+": ["zoom", 0.9], "=": ["zoom", 0.9], "-": ["zoom", 1 / 0.9],
-};
-canvas.addEventListener("keydown", (event) => {
-  if (!keys[event.key] || event.ctrlKey || event.metaKey) return;
-  event.preventDefault();
-  move(...keys[event.key]);
-});
+openPicked();
 
 picker.addEventListener("change", openPicked);
-document.getElementById("file").addEventListener("change", async ({ target }) => {
-  if (target.files[0]) send({ scene: await target.files[0].text() });
+$("file").addEventListener("change", async ({ target }) => {
+  if (target.files[0]) open(await target.files[0].text(), "Ray traced scene");
   target.value = ""; // so the same file can be opened again after an edit
 });
-document.getElementById("save-image").addEventListener("click", () => {
-  canvas.toBlob((blob) => download(blob, "view.png"));
-});
-document.getElementById("save-scene").addEventListener("click", () => workers[0]?.postMessage({ save: true }));
+$("save-image").addEventListener("click", async () => download(await view.image(), "view.png"));
+$("save-scene").addEventListener("click", () => download(view.save(), "scene.json"));
 
-function download(blob, name) {
+$("open-export").addEventListener("click", ({ currentTarget }) => {
+  const opening = $("export").hidden;
+  $("export").hidden = !opening;
+  currentTarget.setAttribute("aria-expanded", opening);
+  view.setAttribute("motion", opening ? $("motion").value : "none");
+  if (opening) writeCode();
+});
+$("motion").addEventListener("change", ({ target }) => view.setAttribute("motion", target.value));
+for (const id of ["format", "motion", "drag", "label"]) $(id).addEventListener("input", writeCode);
+// The exported view is the one on screen, so follow the camera.
+for (const type of ["pointerup", "wheel", "keyup"]) {
+  view.addEventListener(type, () => $("export").hidden || writeCode());
+}
+
+const FILES = { html: "ray-scene.html", react: "RayScene.jsx", file: "ray-scene-offline.html" };
+let latest = 0;
+let code = "";
+
+async function writeCode() {
+  const mine = ++latest;
+  let text;
+  try {
+    text = await exported($("format").value);
+  } catch (error) {
+    return note(`Could not make the code: ${error.message}. Pick the format again to retry.`);
+  }
+  if (mine !== latest) return; // the options changed meanwhile
+  code = text;
+  $("code").value = code.length > 100_000
+    ? "This file is too long to show. Download it, or copy it to paste somewhere else." : code;
+  const local = ["localhost", "127.0.0.1"].includes(location.hostname) && $("format").value !== "file";
+  note(local ? "This code loads the renderer from your computer. Export from the published page to use it on a website." : "");
+}
+
+async function exported(format) {
+  // Six digits are plenty, and the camera has many more after a drag.
+  const scene = JSON.stringify(JSON.parse(view.save()), (_, x) => (typeof x === "number" ? +x.toPrecision(6) : x));
+  const script = new URL("ray-tracer.js", location.href).href;
+  const options = {};
+  if ($("motion").value !== "none") options.motion = $("motion").value;
+  if ($("drag").checked) options.controls = "drag";
+  options.label = $("label").value.trim() || "Ray traced scene";
+
+  if (format === "react") {
+    return `"use client";
+import { createElement, useEffect } from "react";
+
+const scene = ${scene};
+
+export default function RayScene(props) {
+  useEffect(() => {
+    import(/* webpackIgnore: true */ /* @vite-ignore */ ${JSON.stringify(script)});
+  }, []);
+  return createElement("ray-scene", {
+    ...${JSON.stringify(options)},
+    ...props,
+    scene: JSON.stringify(scene),
+  });
+}
+`;
+  }
+
+  const quote = (value) => `'${value.replaceAll("&", "&amp;").replaceAll("'", "&#39;").replaceAll("<", "&lt;")}'`;
+  const attributes = Object.entries(options).map(([name, value]) => ` ${name}=${quote(value)}`).join("");
+  const element = (style) => `<ray-scene${attributes} style="${style}" scene=${quote(scene)}></ray-scene>`;
+  if (format === "html") {
+    return `<script type="module" src="${script}"><\/script>\n${element("width: 100%")}\n`;
+  }
+
+  const get = async (path) => {
+    const response = await fetch(path);
+    if (!response.ok) throw new Error(`${path} did not load`);
+    return response;
+  };
+  const [source, engine] = await Promise.all([
+    get("ray-tracer.js").then((response) => response.text()),
+    get("ray_tracing_agent.wasm").then((response) => response.blob()),
+  ]);
+  const address = await new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.readAsDataURL(engine);
+  });
+  const place = 'new URL("ray_tracing_agent.wasm", import.meta.url).href';
+  if (!source.includes(place)) throw new Error("the renderer has changed");
+  return `<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${options.label.replaceAll("&", "&amp;").replaceAll("<", "&lt;")}</title>
+<style>body { margin: 0; }</style>
+${element("width: 100%; height: 100vh; aspect-ratio: auto")}
+<script type="module">
+${source.replace(place, () => JSON.stringify(address))}<\/script>
+</html>
+`;
+}
+
+const note = (text) => { $("note").textContent = text; };
+$("copy").addEventListener("click", async () => {
+  await writeCode();
+  try {
+    await navigator.clipboard.writeText(code);
+    note(`Copied. ${$("note").textContent}`);
+  } catch {
+    note("The browser blocked copying. Download the file instead.");
+  }
+});
+$("download").addEventListener("click", async () => {
+  await writeCode();
+  if (code) download(code, FILES[$("format").value]);
+});
+
+function download(content, name) {
   const link = document.createElement("a");
-  link.href = URL.createObjectURL(blob);
+  link.href = URL.createObjectURL(new Blob([content]));
   link.download = name;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
-
-start().catch((error) => say(`Could not start: ${error.message}`, true));
 </script>
 </body>
 </html>

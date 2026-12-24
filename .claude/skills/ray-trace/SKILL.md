@@ -31,6 +31,10 @@ Run every command from the repo root. In `cargo run`, everything after `--` goes
 Colours are linear, so they look lighter on screen than their numbers suggest: 0.2 displays as a
 mid grey. Go darker than feels natural.
 
+To put a scene on a website, tell the user to open it on the published page and press Export. The
+README lists the formats and attributes.
+
 If a scene needs something the engine lacks, such as a new shape, tell the user before changing the
-engine. After any change to `src/`, run `cargo test --release` and rebuild the browser version as
+engine. Light and shapes live in both `src/render.rs` and the shader in
+`web/ray-tracer.js`, so change both. After any change to `src/`, run `cargo test --release` and rebuild the browser version as
 the README says.

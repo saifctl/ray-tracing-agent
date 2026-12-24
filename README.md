@@ -1,7 +1,7 @@
 # ray-tracing-agent
 
-A CPU ray tracer in Rust that you explore with the mouse, on the desktop or in the browser, and a
-Claude Code skill that builds scenes for it from a description.
+A ray tracer you explore with the mouse, on the desktop or in the browser. It exports scenes as
+components for your website, and a Claude Code skill builds scenes from a description.
 
 **[Try it in your browser](https://saifctl.github.io/ray-tracing-agent/web/)**
 
@@ -42,10 +42,38 @@ cargo run --release -- examples/spheres.json spheres.png --preview
 
 Always use `--release`: debug builds render many times slower.
 
-## Run it in the browser
+## Put a scene on your website
 
-The engine also compiles to WebAssembly and runs on the visitor's own machine, one worker per core.
-Build it once, then serve this folder and open http://localhost:8797/web/:
+Open the [live page](https://saifctl.github.io/ray-tracing-agent/web/), frame the view you want and
+press **Export**. Choose a motion and one of three formats:
+
+- **HTML**: a script tag and a `<ray-scene>` element to paste in any page
+- **React**: a component file, which works with React 18 and 19
+- **One file**: a page with everything inside, which works offline
+
+```html
+<script type="module" src="https://saifctl.github.io/ray-tracing-agent/web/ray-tracer.js"></script>
+<ray-scene motion="sway" controls="drag" label="A red car in a corner mirror" scene='{...}'></ray-scene>
+```
+
+| Attribute | Values |
+|---|---|
+| `scene` | The scene as JSON |
+| `motion` | `sway`, `spin`, `pointer` or `scroll`. Leave out for a still view |
+| `controls` | `drag`, or `full` to also pan and zoom. Leave out for none |
+| `label` | What the scene shows, for screen readers |
+
+The element is 16:9 unless you size it with CSS. It pauses off screen, and stays still for visitors
+who ask for reduced motion. Anything inside it, such as a picture, shows in browsers without WebGL 2.
+
+HTML and React exports load the renderer from this site, so they change when it does. To avoid that,
+host `ray-tracer.js` and `ray_tracing_agent.wasm` together on your own site.
+
+## Work on the browser version
+
+The visitor's graphics card traces the rays, in `web/ray-tracer.js`. The Rust engine, compiled to
+WebAssembly, checks scenes, moves the camera and lays the scene out for the shader. Build it, then
+serve this folder and open http://localhost:8797/web/:
 
 ```
 rustup target add wasm32-unknown-unknown
@@ -54,8 +82,8 @@ cp target/wasm32-unknown-unknown/release/ray_tracing_agent.wasm web/
 python -m http.server 8797 --bind 127.0.0.1
 ```
 
-Any static host works, with no special headers. It needs the `web`, `scenes` and `examples` folders.
-Every push to `main` publishes the site to GitHub Pages.
+The shader repeats the light rules of `src/render.rs`, so change both together. Every push to `main`
+publishes the site to GitHub Pages.
 
 ## What a scene can hold
 

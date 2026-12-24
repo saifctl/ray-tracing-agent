@@ -48,10 +48,6 @@ pub fn accumulate(
             }
         }
     };
-    // Browsers cannot start threads here: the web page runs one copy of the engine per core.
-    if cfg!(target_arch = "wasm32") {
-        return work();
-    }
     std::thread::scope(|scope| {
         for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
             scope.spawn(&work);
@@ -189,7 +185,7 @@ fn hit_sphere(center: DVec3, radius: f64, origin: DVec3, direction: DVec3) -> Op
 }
 
 /// Centre and radius of the sphere a dome is cut from.
-fn dome_sphere(center: DVec3, axis: DVec3, radius: f64, height: f64) -> (DVec3, f64) {
+pub fn dome_sphere(center: DVec3, axis: DVec3, radius: f64, height: f64) -> (DVec3, f64) {
     let full_radius = (radius * radius + height * height) / (2.0 * height);
     (center + (height - full_radius) * axis, full_radius)
 }
