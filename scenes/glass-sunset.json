@@ -1,0 +1,12 @@
+{
+  "camera": { "position": [0.6, 1.9, 7.5], "look_at": [0, 0.75, 0], "fov": 34 },
+  "sky": { "horizon": [1.0, 0.42, 0.14], "zenith": [0.07, 0.09, 0.26] },
+  "sun": { "direction": [-0.75, 0.22, -0.6], "color": [2.2, 1.0, 0.4] },
+  "objects": [
+    { "shape": { "type": "box", "min": [-4, -0.25, -2], "max": [4, 0, 2.2] }, "material": { "type": "metal", "color": [0.1, 0.06, 0.045], "roughness": 0.12 } },
+    { "shape": { "type": "box", "min": [-200, -3.2, -200], "max": [200, -3, 200] }, "material": { "type": "diffuse", "color": [0.05, 0.035, 0.03] } },
+    { "shape": { "type": "sphere", "center": [-1.75, 0.8, 0], "radius": 0.8 }, "material": { "type": "glass", "ior": 1.5 } },
+    { "shape": { "type": "sphere", "center": [0.15, 1, -0.3], "radius": 1 }, "material": { "type": "glass", "ior": 1.5 } },
+    { "shape": { "type": "sphere", "center": [1.85, 0.6, 0.4], "radius": 0.6 }, "material": { "type": "glass", "ior": 1.5 } }
+  ]
+}

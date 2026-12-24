@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ray tracer</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; padding: 16px;
+    display: flex; flex-direction: column; align-items: center; gap: 12px;
+    background: #15171a; color: #d9dce0; font: 15px/1.5 system-ui, sans-serif;
+  }
+  header, footer { width: 100%; max-width: 1280px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+  h1 { margin: 0 auto 0 0; font-size: 17px; font-weight: 600; }
+  select, button, .file {
+    min-height: 40px; padding: 0 12px; display: inline-flex; align-items: center;
+    background: #23262b; color: inherit; border: 1px solid #3b4048; border-radius: 6px;
+    font: inherit; cursor: pointer;
+  }
+  select:hover, button:hover, .file:hover { background: #2d3138; }
+  :focus-visible, .file:focus-within { outline: 2px solid #ff8a3d; outline-offset: 2px; }
+  .file input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+  canvas {
+    width: 100%; max-width: min(1280px, calc((100vh - 170px) * 960 / 544)); min-width: min(100%, 320px);
+    aspect-ratio: 960 / 544; background: #000; border-radius: 6px;
+    cursor: grab; touch-action: none;
+  }
+  canvas:active { cursor: grabbing; }
+  footer { color: #a3a9b2; font-size: 14px; justify-content: space-between; }
+  #status { font-variant-numeric: tabular-nums; }
+  #status.error { color: #ff9b8a; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Ray tracer</h1>
+  <label for="scene">Scene</label>
+  <select id="scene">
+    <option value="../scenes/corner-mirror.json">Corner mirror</option>
+    <option value="../scenes/glass-sunset.json">Glass at sunset</option>
+    <option value="../examples/spheres.json">Spheres</option>
+  </select>
+  <label class="file">Open scene file<input id="file" type="file" accept=".json,application/json"></label>
+  <button id="save-image">Save image</button>
+  <button id="save-scene">Save scene</button>
+</header>
+<canvas id="canvas" width="960" height="544" tabindex="0" role="img"
+  aria-label="Ray traced scene. Arrow keys orbit, plus and minus zoom."></canvas>
+<footer>
+  <span>Drag to orbit. Right-drag or Shift-drag to pan. Scroll or pinch to zoom.</span>
+  <span id="status" role="status">Loading</span>
+</footer>
+<script type="module">
+const canvas = document.getElementById("canvas");
+const context = canvas.getContext("2d");
+const status = document.getElementById("status");
+const picker = document.getElementById("scene");
+const view = { width: canvas.width, height: canvas.height, rows: 8 };
+
+const say = (text, error = false) => {
+  status.textContent = text;
+  status.classList.toggle("error", error);
+};
+
+// One core stays free for the page itself.
+const count = Math.min(16, Math.max(1, (navigator.hardwareConcurrency || 4) - 1));
+let workers = [];
+const tell = (message) => workers.forEach((worker) => worker.postMessage(message));
+
+function receive({ data }, isFirst) {
+  if (data.pixels) {
+    context.putImageData(new ImageData(data.pixels, view.width), 0, data.band * view.rows);
+    // An error stays readable until a scene loads.
+    if (isFirst && data.samples && !status.classList.contains("error")) {
+      say(`${data.samples} sample${data.samples > 1 ? "s" : ""} per pixel`);
+    }
+  } else if (isFirst && data.error) {
+    say(`This scene has a problem: ${data.error}`, true);
+  } else if (isFirst && data.loaded) {
+    say("Rendering");
+  } else if (data.saved) {
+    download(new Blob([data.saved], { type: "application/json" }), "scene.json");
+  }
+}
+
+async function start() {
+  const response = await fetch("ray_tracing_agent.wasm");
+  if (!response.ok) throw new Error("the engine is missing, build it as the README says");
+  const module = await WebAssembly.compile(await response.arrayBuffer());
+  const bands = Array.from({ length: view.height / view.rows }, (_, band) => band);
+  workers = await Promise.all(Array.from({ length: count }, (_, i) => new Promise((resolve, reject) => {
+    const worker = new Worker("worker.js");
+    worker.onerror = (event) => {
+      say(`The renderer stopped: ${event.message}. Reload the page to restart it.`, true);
+      reject(new Error(event.message));
+    };
+    worker.onmessage = () => {
+      worker.onmessage = (event) => receive(event, i === 0);
+      resolve(worker);
+    };
+    // Every worker takes every count-th strip, which spreads the slow parts of the image.
+    worker.postMessage({ start: { module, view, bands: bands.filter((band) => band % count === i) } });
+  })));
+  await openPicked();
+}
+
+async function openPicked() {
+  const response = await fetch(picker.value);
+  if (!response.ok) return say(`Could not load ${picker.value}`, true);
+  tell({ scene: await response.text() });
+}
+
+// Moves are sent once per frame, however often the mouse reports.
+let moves = [];
+function move(...change) {
+  if (!moves.length) {
+    requestAnimationFrame(() => {
+      tell({ moves });
+      moves = [];
+    });
+  }
+  const same = moves.find(([kind]) => kind === change[0]);
+  if (!same) moves.push(change);
+  else if (change[0] === "zoom") same[1] *= change[1];
+  else { same[1] += change[1]; same[2] += change[2]; }
+}
+
+const pointers = new Map();
+const pinch = () => {
+  const [a, b] = [...pointers.values()];
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, size: Math.hypot(a.x - b.x, a.y - b.y) || 1 };
+};
+canvas.addEventListener("pointerdown", (event) => {
+  canvas.setPointerCapture(event.pointerId);
+  pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+});
+canvas.addEventListener("pointermove", (event) => {
+  const last = pointers.get(event.pointerId);
+  if (!last) return;
+  const now = { x: event.clientX, y: event.clientY };
+  const height = canvas.clientHeight;
+  if (pointers.size === 2) {
+    const before = pinch();
+    pointers.set(event.pointerId, now);
+    const after = pinch();
+    move("zoom", before.size / after.size);
+    move("pan", (after.x - before.x) / height, (after.y - before.y) / height);
+    return;
+  }
+  pointers.set(event.pointerId, now);
+  const [dx, dy] = [now.x - last.x, now.y - last.y];
+  if (event.buttons & 2 || event.shiftKey) move("pan", dx / height, dy / height);
+  else move("orbit", dx, dy);
+});
+for (const end of ["pointerup", "pointercancel"]) {
+  canvas.addEventListener(end, (event) => pointers.delete(event.pointerId));
+}
+canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+canvas.addEventListener("wheel", (event) => {
+  event.preventDefault();
+  if (event.deltaY) move("zoom", event.deltaY > 0 ? 1 / 0.9 : 0.9);
+}, { passive: false });
+
+const keys = {
+  ArrowLeft: ["orbit", 20, 0], ArrowRight: ["orbit", -20, 0],
+  ArrowUp: ["orbit", 0, 20], ArrowDown: ["orbit", 0, -20],
+  "+": ["zoom", 0.9], "=": ["zoom", 0.9], "-": ["zoom", 1 / 0.9],
+};
+canvas.addEventListener("keydown", (event) => {
+  if (!keys[event.key] || event.ctrlKey || event.metaKey) return;
+  event.preventDefault();
+  move(...keys[event.key]);
+});
+
+picker.addEventListener("change", openPicked);
+document.getElementById("file").addEventListener("change", async ({ target }) => {
+  if (target.files[0]) tell({ scene: await target.files[0].text() });
+  target.value = ""; // so the same file can be opened again after an edit
+});
+document.getElementById("save-image").addEventListener("click", () => {
+  canvas.toBlob((blob) => download(blob, "view.png"));
+});
+document.getElementById("save-scene").addEventListener("click", () => workers[0]?.postMessage({ save: true }));
+
+function download(blob, name) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+start().catch((error) => say(`Could not start: ${error.message}`, true));
+</script>
+</body>
+</html>

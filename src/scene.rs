@@ -1,11 +1,10 @@
-//! The scene format. Doc comments here become the tool schema the model reads.
+//! The scene format. The ray-trace skill sends Claude here, so keep the comments complete.
 
 use glam::DVec3;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// A 3D scene. Y is up and distances are in arbitrary units. Colours are linear RGB from 0 to 1.
-#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Scene {
     pub camera: Camera,
@@ -16,7 +15,7 @@ pub struct Scene {
     pub objects: Vec<Object>,
 }
 
-#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Camera {
     pub position: [f64; 3],
@@ -26,14 +25,14 @@ pub struct Camera {
 }
 
 /// Background gradient. It also lights the scene, so use dark colours for night.
-#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sky {
     pub horizon: [f64; 3],
     pub zenith: [f64; 3],
 }
 
-#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Sun {
     /// Vector pointing from the scene towards the sun.
@@ -42,14 +41,14 @@ pub struct Sun {
     pub color: [f64; 3],
 }
 
-#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Object {
     pub shape: Shape,
     pub material: Material,
 }
 
-#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Shape {
     Sphere {
@@ -58,9 +57,21 @@ pub enum Shape {
     },
     /// Axis-aligned box between two opposite corners. Every min must be below its max.
     Box { min: [f64; 3], max: [f64; 3] },
+    /// A slice of a sphere with a flat back, such as a convex traffic mirror, a lens or, when
+    /// very shallow, a disc.
+    Dome {
+        /// Middle of the flat back.
+        center: [f64; 3],
+        /// Where the bulge points.
+        direction: [f64; 3],
+        /// Radius of the flat back.
+        radius: f64,
+        /// How far the bulge rises, up to the radius, which makes a half sphere.
+        height: f64,
+    },
 }
 
-#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Material {
     /// Matte surface.
@@ -74,7 +85,7 @@ pub enum Material {
 }
 
 impl Scene {
-    /// The model writes these values, so reject what the renderer cannot handle.
+    /// Scenes are written by hand or by Claude, so reject what the renderer cannot handle.
     pub fn validate(&self) -> Result<(), String> {
         let unit = |c: &[f64; 3]| c.iter().all(|x| (0.0..=1.0).contains(x));
         let positive = |c: &[f64; 3]| c.iter().all(|&x| x >= 0.0);
@@ -96,7 +107,7 @@ impl Scene {
                 return Err("sun.color must not be negative".into());
             }
         }
-        // shortcut: every ray tests every object, add a BVH before raising this limit.
+        // shortcut: the tree over the objects is rebuilt for every strip drawn, keep it before raising this.
         if self.objects.len() > 500 {
             return Err("at most 500 objects are supported".into());
         }
@@ -104,9 +115,15 @@ impl Scene {
             let shape_ok = match &object.shape {
                 Shape::Sphere { radius, .. } => *radius > 0.0,
                 Shape::Box { min, max } => DVec3::from(*min).cmplt(DVec3::from(*max)).all(),
+                Shape::Dome { direction, radius, height, .. } => {
+                    *direction != [0.0; 3] && *height > 0.0 && height <= radius
+                }
             };
             if !shape_ok {
-                return Err(format!("objects[{i}]: radius must be above 0 and box min below max"));
+                return Err(format!(
+                    "objects[{i}]: radius must be above 0, box min below max, dome height above 0 \
+                     and at most its radius, and dome direction not zero"
+                ));
             }
             let material_ok = match &object.material {
                 Material::Diffuse { color } => unit(color),

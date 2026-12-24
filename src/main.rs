@@ -1,40 +1,40 @@
-mod agent;
-mod render;
-mod scene;
+mod viewer;
 
 use std::error::Error;
 use std::fs;
-use std::path::Path;
 
-use scene::Scene;
+use ray_tracing_agent::render::render;
+use ray_tracing_agent::scene::Scene;
 
 const FINAL: (usize, usize, usize) = (1920, 1080, 64);
-const USAGE: &str = "usage: ray-tracing-agent <description or scene.json> <output.png>";
+const PREVIEW: (usize, usize, usize) = (640, 360, 64);
+const USAGE: &str = "usage: ray-tracing-agent <scene.json> [output.png [--preview]]
+Without an output file, the scene opens in an interactive window.
+--preview renders a small image quickly.";
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [input, output] = args.as_slice() else { return Err(USAGE.into()) };
-    let output = Path::new(output);
-    if output.extension().is_none_or(|extension| extension != "png") {
-        return Err(USAGE.into());
-    }
-
-    let scene: Scene = if input.ends_with(".json") {
-        serde_json::from_str(&fs::read_to_string(input)?)?
-    } else {
-        let client = anthropic::Client::from_env()?;
-        let scene = agent::run(&client, input).await?.ok_or("Claude did not render a scene")?;
-        // Saved before the slow final render, so the scene survives an interruption.
-        fs::write(output.with_extension("json"), serde_json::to_string_pretty(&scene)?)?;
-        scene
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (input, output) = match args[..] {
+        [input] => (input, None),
+        [input, output] if output.ends_with(".png") => (input, Some((output, FINAL))),
+        [input, output, "--preview"] if output.ends_with(".png") => {
+            (input, Some((output, PREVIEW)))
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
     };
+
+    let text = fs::read_to_string(input).map_err(|e| format!("cannot read {input}: {e}"))?;
+    let scene: Scene = serde_json::from_str(&text)?;
     scene.validate()?;
 
-    let (width, height, samples) = FINAL;
+    let Some((output, (width, height, samples))) = output else { return viewer::run(scene) };
     eprintln!("rendering {width}x{height} at {samples} samples per pixel");
-    fs::write(output, encode_png(&render::render(&scene, width, height, samples), width, height))?;
-    eprintln!("wrote {}", output.display());
+    fs::write(output, encode_png(&render(&scene, width, height, samples), width, height))?;
+    eprintln!("wrote {output}");
     Ok(())
 }
 

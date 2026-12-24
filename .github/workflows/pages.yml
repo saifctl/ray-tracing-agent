@@ -1,0 +1,37 @@
+name: Publish the browser version
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}web/
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo rustc --locked --release --lib --crate-type cdylib --target wasm32-unknown-unknown
+      - name: Collect the site
+        run: |
+          mkdir site
+          cp -r web scenes examples site/
+          cp target/wasm32-unknown-unknown/release/ray_tracing_agent.wasm site/web/
+          echo '<!doctype html><title>Ray tracer</title><meta http-equiv="refresh" content="0; url=web/"><a href="web/">Open the ray tracer</a>' > site/index.html
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - uses: actions/deploy-pages@v5
+        id: deploy

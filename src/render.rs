@@ -1,62 +1,89 @@
 //! A CPU path tracer: spheres and boxes, lit by a sky, an optional sun and light materials.
 
 use std::f64::consts::TAU;
+use std::ops::Range;
 use std::sync::Mutex;
 
 use glam::DVec3;
 
-use crate::scene::{Material, Object, Scene, Shape};
+use crate::scene::{Camera, Material, Scene, Shape};
+use crate::tree::Tree;
 
 const MAX_BOUNCES: usize = 12;
 /// Keeps a bounced ray from hitting the surface it starts on.
 const EPSILON: f64 = 1e-4;
 
-/// Renders to 8-bit sRGB, using every core. The scene must have passed `validate`.
+/// Renders to 8-bit sRGB. The scene must have passed `validate`.
 pub fn render(scene: &Scene, width: usize, height: usize, samples: usize) -> Vec<u8> {
+    let mut sums = vec![DVec3::ZERO; width * height];
+    accumulate(scene, (width, height), 0, &mut sums, 0..samples);
+    sums.iter().flat_map(|&sum| to_srgb(sum / samples as f64)).collect()
+}
+
+/// Adds samples to `sums`, which holds whole rows from `first_row` on, using every core.
+pub fn accumulate(
+    scene: &Scene,
+    (width, height): (usize, usize),
+    first_row: usize,
+    sums: &mut [DVec3],
+    samples: Range<usize>,
+) {
     let position = DVec3::from(scene.camera.position);
-    let forward = (DVec3::from(scene.camera.look_at) - position).normalize();
-    let right = match forward.cross(DVec3::Y).try_normalize() {
-        Some(right) => right,
-        None => DVec3::X, // looking straight up or down
-    };
-    let up = right.cross(forward);
+    let (right, up, forward) = basis(&scene.camera);
     let half = (scene.camera.fov.to_radians() / 2.0).tan();
 
-    let mut pixels = vec![0; width * height * 3];
-    let rows = Mutex::new(pixels.chunks_mut(width * 3).enumerate());
+    let tree = Tree::new(&scene.objects);
+    let rows = Mutex::new(sums.chunks_mut(width).zip(first_row..));
     let work = || {
         loop {
-            let Some((y, row)) = rows.lock().unwrap().next() else { break };
-            let mut rng = Rng::new(y as u64);
-            for (x, pixel) in row.chunks_mut(3).enumerate() {
-                let mut sum = DVec3::ZERO;
-                for _ in 0..samples {
+            let Some((row, y)) = rows.lock().unwrap().next() else { break };
+            for sample in samples.clone() {
+                let mut rng = Rng::new(y, sample);
+                for (x, sum) in row.iter_mut().enumerate() {
                     let u = (2.0 * (x as f64 + rng.next()) - width as f64) / height as f64;
                     let v = 1.0 - 2.0 * (y as f64 + rng.next()) / height as f64;
                     let direction = (forward + half * (u * right + v * up)).normalize();
-                    sum += trace(scene, position, direction, &mut rng);
-                }
-                let color = (sum / samples as f64).clamp(DVec3::ZERO, DVec3::ONE);
-                for (byte, channel) in pixel.iter_mut().zip(color.to_array()) {
-                    *byte = (channel.powf(1.0 / 2.2) * 255.0).round() as u8;
+                    *sum += trace(scene, &tree, position, direction, &mut rng);
                 }
             }
         }
     };
+    // Browsers cannot start threads here: the web page runs one copy of the engine per core.
+    if cfg!(target_arch = "wasm32") {
+        return work();
+    }
     std::thread::scope(|scope| {
         for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
             scope.spawn(&work);
         }
     });
-    pixels
+}
+
+/// The camera's right, up and forward directions.
+pub fn basis(camera: &Camera) -> (DVec3, DVec3, DVec3) {
+    let forward = (DVec3::from(camera.look_at) - DVec3::from(camera.position)).normalize();
+    // The fallback is for looking straight up or down.
+    let right = forward.cross(DVec3::Y).try_normalize().unwrap_or(DVec3::X);
+    (right, right.cross(forward), forward)
+}
+
+pub fn to_srgb(color: DVec3) -> [u8; 3] {
+    let clamped = color.clamp(DVec3::ZERO, DVec3::ONE).to_array();
+    clamped.map(|channel| (channel.powf(1.0 / 2.2) * 255.0).round() as u8)
 }
 
 /// The light arriving along one ray.
-fn trace(scene: &Scene, mut origin: DVec3, mut direction: DVec3, rng: &mut Rng) -> DVec3 {
+fn trace(
+    scene: &Scene,
+    tree: &Tree,
+    mut origin: DVec3,
+    mut direction: DVec3,
+    rng: &mut Rng,
+) -> DVec3 {
     let mut light = DVec3::ZERO;
     let mut throughput = DVec3::ONE;
     for _ in 0..MAX_BOUNCES {
-        let Some((distance, object)) = nearest(scene, origin, direction) else {
+        let Some((distance, object)) = tree.nearest(origin, direction) else {
             let t = direction.y.max(0.0).sqrt();
             let sky = DVec3::from(scene.sky.horizon).lerp(scene.sky.zenith.into(), t);
             return light + throughput * sky;
@@ -74,7 +101,7 @@ fn trace(scene: &Scene, mut origin: DVec3, mut direction: DVec3, rng: &mut Rng) 
                     let to_sun = DVec3::from(sun.direction).normalize();
                     let cosine = normal.dot(to_sun);
                     // shortcut: glass casts a solid shadow, add caustics if glass scenes look too dark.
-                    if cosine > 0.0 && nearest(scene, origin, to_sun).is_none() {
+                    if cosine > 0.0 && !tree.is_blocked(origin, to_sun) {
                         light += throughput * DVec3::from(sun.color) * cosine;
                     }
                 }
@@ -108,27 +135,31 @@ fn trace(scene: &Scene, mut origin: DVec3, mut direction: DVec3, rng: &mut Rng) 
     light
 }
 
-fn nearest(scene: &Scene, origin: DVec3, direction: DVec3) -> Option<(f64, &Object)> {
-    scene
-        .objects
-        .iter()
-        .filter_map(|object| Some((hit(&object.shape, origin, direction)?, object)))
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-}
-
 /// Distance to the first hit in front of the origin. The direction must be normalized.
-fn hit(shape: &Shape, origin: DVec3, direction: DVec3) -> Option<f64> {
+pub fn hit(shape: &Shape, origin: DVec3, direction: DVec3) -> Option<f64> {
     let (near, far) = match shape {
         Shape::Sphere { center, radius } => {
-            let to_center = DVec3::from(*center) - origin;
-            let middle = to_center.dot(direction);
-            let half = (radius * radius - (to_center - middle * direction).length_squared()).sqrt();
-            (middle - half, middle + half) // NaN on a miss, which fails the comparisons below
+            hit_sphere((*center).into(), *radius, origin, direction)?
+        }
+        // Where the ray is both inside the full sphere and in front of the flat back.
+        Shape::Dome { center, direction: axis, radius, height } => {
+            let axis = DVec3::from(*axis).normalize();
+            let (middle, full_radius) = dome_sphere((*center).into(), axis, *radius, *height);
+            let (near, far) = hit_sphere(middle, full_radius, origin, direction)?;
+            let in_front = (origin - DVec3::from(*center)).dot(axis);
+            let speed = direction.dot(axis);
+            if speed > 0.0 {
+                (near.max(-in_front / speed), far)
+            } else if speed < 0.0 {
+                (near, far.min(-in_front / speed))
+            } else if in_front >= 0.0 {
+                (near, far)
+            } else {
+                return None;
+            }
         }
         Shape::Box { min, max } => {
-            let a = (DVec3::from(*min) - origin) / direction;
-            let b = (DVec3::from(*max) - origin) / direction;
-            (a.min(b).max_element(), a.max(b).min_element())
+            hit_box((*min).into(), (*max).into(), origin, direction.recip())
         }
     };
     if near > far {
@@ -142,10 +173,42 @@ fn hit(shape: &Shape, origin: DVec3, direction: DVec3) -> Option<f64> {
     }
 }
 
+/// Where a line enters and leaves a box. It misses if it enters after it leaves.
+pub fn hit_box(min: DVec3, max: DVec3, origin: DVec3, inverse_direction: DVec3) -> (f64, f64) {
+    let a = (min - origin) * inverse_direction;
+    let b = (max - origin) * inverse_direction;
+    (a.min(b).max_element(), a.max(b).min_element())
+}
+
+/// Where a line enters and leaves a sphere.
+fn hit_sphere(center: DVec3, radius: f64, origin: DVec3, direction: DVec3) -> Option<(f64, f64)> {
+    let to_center = center - origin;
+    let middle = to_center.dot(direction);
+    let squared = radius * radius - (to_center - middle * direction).length_squared();
+    (squared >= 0.0).then(|| (middle - squared.sqrt(), middle + squared.sqrt()))
+}
+
+/// Centre and radius of the sphere a dome is cut from.
+fn dome_sphere(center: DVec3, axis: DVec3, radius: f64, height: f64) -> (DVec3, f64) {
+    let full_radius = (radius * radius + height * height) / (2.0 * height);
+    (center + (height - full_radius) * axis, full_radius)
+}
+
 /// The outward normal at a point on the surface.
 fn normal(shape: &Shape, point: DVec3) -> DVec3 {
     match shape {
         Shape::Sphere { center, .. } => (point - DVec3::from(*center)).normalize(),
+        Shape::Dome { center, direction, radius, height } => {
+            let (center, axis) = (DVec3::from(*center), DVec3::from(*direction).normalize());
+            let (middle, full_radius) = dome_sphere(center, axis, *radius, *height);
+            let from_middle = point - middle;
+            let to_back = (point - center).dot(axis).abs();
+            if to_back < (from_middle.length() - full_radius).abs() {
+                -axis
+            } else {
+                from_middle.normalize()
+            }
+        }
         Shape::Box { min, max } => {
             let (min, max) = (DVec3::from(*min), DVec3::from(*max));
             let faces = [
@@ -162,13 +225,13 @@ fn normal(shape: &Shape, point: DVec3) -> DVec3 {
     }
 }
 
-/// SplitMix64. Seeded per row, so a scene always renders to the same image.
+/// SplitMix64. Seeded per row and sample, so a scene always renders to the same image.
 struct Rng(u64);
 
 impl Rng {
-    fn new(row: u64) -> Self {
-        // Spread the seeds out: rows with neighbouring states would share random numbers.
-        Self((row + 1).wrapping_mul(0xD1342543DE82EF95))
+    fn new(row: usize, sample: usize) -> Self {
+        // Spread the seeds out: neighbouring states would share random numbers.
+        Self((((sample as u64) << 32) + row as u64 + 1).wrapping_mul(0xD1342543DE82EF95))
     }
 
     /// Uniform in 0..1.
@@ -212,6 +275,7 @@ mod tests {
         for shape in [
             json!({"type": "sphere", "center": [0, 0, 0], "radius": 1}),
             json!({"type": "box", "min": [-1, -1, -1], "max": [1, 1, 1]}),
+            json!({"type": "dome", "center": [0, 0, 0], "direction": [1, 1, 2], "radius": 1, "height": 0.3}),
         ] {
             for material in [
                 json!({"type": "diffuse", "color": [1, 1, 1]}),
@@ -248,5 +312,45 @@ mod tests {
         });
         let shadowed = render(&scene(0.0, sun, json!([wall, blocker])), 4, 4, 4);
         assert!(shadowed.iter().all(|&p| p == 0), "{shadowed:?}");
+    }
+    #[test]
+    fn dome_is_a_slice_of_a_sphere_with_a_flat_back() {
+        let dome = Shape::Dome {
+            center: [0.0; 3],
+            direction: [0.0, 0.0, 2.0],
+            radius: 1.0,
+            height: 0.25,
+        };
+        let from_front = |x| hit(&dome, DVec3::new(x, 0.0, 5.0), DVec3::NEG_Z);
+        let from_back = |x| hit(&dome, DVec3::new(x, 0.0, -5.0), DVec3::Z);
+        assert!((from_front(0.0).unwrap() - 4.75).abs() < 1e-9);
+        assert!((from_front(0.999).unwrap() - 5.0).abs() < 1e-2);
+        assert!((from_back(0.5).unwrap() - 5.0).abs() < 1e-9);
+        assert!(from_front(1.01).is_none() && from_back(1.01).is_none());
+
+        assert_eq!(normal(&dome, DVec3::new(0.5, 0.0, 0.0)), DVec3::NEG_Z);
+        assert!(normal(&dome, DVec3::new(0.0, 0.0, 0.25)).distance(DVec3::Z) < 1e-9);
+        // The rim leans outwards, which is what gives a convex mirror its wide view.
+        let rim = normal(&dome, DVec3::new(0.999, 0.0, 0.0005));
+        assert!(rim.x > 0.4 && rim.z > 0.8, "{rim}");
+    }
+
+    /// The window renders in bands and passes, which must add up to the same image.
+    #[test]
+    fn bands_and_passes_match_a_single_render() {
+        let ball = json!([{
+            "shape": {"type": "sphere", "center": [0, 0, 0], "radius": 1},
+            "material": {"type": "diffuse", "color": [0.8, 0.3, 0.1]},
+        }]);
+        let scene = scene(0.5, json!(null), ball);
+        let mut whole = vec![DVec3::ZERO; 8 * 6];
+        accumulate(&scene, (8, 6), 0, &mut whole, 0..2);
+        let mut parts = vec![DVec3::ZERO; 8 * 6];
+        for sample in 0..2 {
+            for (band, rows) in parts.chunks_mut(8 * 4).enumerate() {
+                accumulate(&scene, (8, 6), band * 4, rows, sample..sample + 1);
+            }
+        }
+        assert_eq!(whole, parts);
     }
 }
